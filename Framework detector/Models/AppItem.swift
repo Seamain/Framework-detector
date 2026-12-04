@@ -45,12 +45,7 @@ struct AppInfo: Identifiable, Sendable {
     var sparkleURL: URL? = nil
 
     var archCategory: ArchCategory {
-        let hasIntel = architectures.contains(.x86_64) || architectures.contains(.i386)
-        let hasARM   = architectures.contains(.arm64)  || architectures.contains(.arm)
-        if hasIntel && hasARM { return .universal }
-        if hasIntel { return .intel }
-        if hasARM   { return .applesilicon }
-        return .unknown
+        ArchCategory(architectures: architectures)
     }
 
     var homepageURL: URL {
