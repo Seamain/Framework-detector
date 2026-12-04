@@ -48,6 +48,34 @@
 2. 使用 Sparkle 的 `generate_keys` 工具生成 EdDSA 密钥对，并将生成的 **`SUPublicEDKey`** 添加到你的 `Info.plist` 中。
 3. 将 `Info.plist` 中的 **`SUFeedURL`** 替换为你自己部署在 GitHub Pages 或私有服务器上的 `appcast.xml` 地址。
 
+## 🤖 自动构建与发布
+
+仓库的 `.github/workflows/` 下有两个 GitHub Actions 工作流：
+
+- **`ci.yml`** —— 每次推送到 `master`/`develop` 以及每个 Pull Request 都会编译并运行单元测试。
+- **`release.yml`** —— 负责编译、签名、公证并打包 DMG。
+
+触发发布的方式：
+
+| 触发方式 | 结果 |
+| --- | --- |
+| 推送形如 `v1.1.2` 的 tag | 创建 GitHub Release（内含 `Framework-detector-1.1.2.dmg`），并把刷新后的 `appcast.xml` 提交回默认分支（即 `SUFeedURL` 指向的 `https://fd.seamain.org/appcast.xml`） |
+| *Actions → Release DMG → Run workflow* | 将 DMG 作为工作流产物上传；勾选 **publish** 可同时创建 Release |
+
+版本号由 tag 决定：`v1.2.3` 会以 `MARKETING_VERSION = 1.2.3`、`CURRENT_PROJECT_VERSION = 10203` 构建 —— 后者是一个始终递增的构建号，Sparkle 正是用它来判断更新是否更新。
+
+### 仓库 Secrets
+
+| Secret | 用途 | 说明 |
+| --- | --- | --- |
+| `SPARKLE_PRIVATE_KEY` | 发布 | 与 `Framework-detector-Info.plist` 中 `SUPublicEDKey` 对应的 EdDSA 私钥（用 Sparkle 的 `generate_keys -x` 导出）。若与 App 内的公钥不匹配，工作流会拒绝发布。 |
+| `MACOS_CERTIFICATE` | 签名 | *Developer ID Application* `.p12` 的 base64 |
+| `MACOS_CERTIFICATE_PASSWORD` | 签名 | 该 `.p12` 的密码 |
+| `APPLE_TEAM_ID` | 签名 | 可选 —— 留空时从证书中解析 |
+| `APPLE_API_KEY_ID`、`APPLE_API_ISSUER_ID`、`APPLE_API_PRIVATE_KEY` | 公证 | App Store Connect API Key（`.p8` 的 base64） |
+
+未配置证书相关 Secret 时依然会编译并打包，但仅做 ad-hoc 签名：首次启动时 Gatekeeper 会拦截提示，且未公证。未配置 `SPARKLE_PRIVATE_KEY` 时不会生成 appcast，且工作流会拒绝发布 Release —— 否则已安装的用户永远收不到更新。
+
 ## 📄 开源协议
 
 本项目基于 MIT 协议开源。欢迎自由学习、修改和分发。

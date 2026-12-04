@@ -48,6 +48,34 @@ If you are compiling this project yourself and want to distribute it:
 2. Generate your EdDSA keys (`generate_keys` tool) and place the **`SUPublicEDKey`** in your `Info.plist`.
 3. Set your **`SUFeedURL`** in the `Info.plist` to point to your `appcast.xml` hosted on GitHub Pages or your own server.
 
+## 🤖 Automated builds & releases
+
+Two GitHub Actions workflows live in `.github/workflows/`:
+
+- **`ci.yml`** — builds the app and runs the unit tests on every push to `master`/`develop` and on every pull request.
+- **`release.yml`** — builds, signs, notarises and packages the DMG.
+
+How to trigger a release:
+
+| Trigger | Result |
+| --- | --- |
+| Push a tag such as `v1.1.2` | Publishes a GitHub Release with `Framework-detector-1.1.2.dmg`, and commits a refreshed `appcast.xml` to the default branch (served at the `SUFeedURL`, `https://fd.seamain.org/appcast.xml`) |
+| *Actions → Release DMG → Run workflow* | Uploads the DMG as a workflow artifact. Tick **publish** to also create a release. |
+
+The tag drives the version: `v1.2.3` is built as `MARKETING_VERSION = 1.2.3` and `CURRENT_PROJECT_VERSION = 10203` — a build number that always grows, which is what Sparkle compares when deciding whether an update is newer.
+
+### Repository secrets
+
+| Secret | Needed for | Purpose |
+| --- | --- | --- |
+| `SPARKLE_PRIVATE_KEY` | publishing | EdDSA private key matching `SUPublicEDKey` in `Framework-detector-Info.plist` (export it with Sparkle's `generate_keys -x`). The workflow refuses to publish if the key does not match the app. |
+| `MACOS_CERTIFICATE` | signing | base64 of the *Developer ID Application* `.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | signing | password of that `.p12` |
+| `APPLE_TEAM_ID` | signing | optional — derived from the certificate when omitted |
+| `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`, `APPLE_API_PRIVATE_KEY` | notarising | App Store Connect API key (`.p8`, base64-encoded) |
+
+Without the certificate secrets the app is still built and packaged, but only ad-hoc signed: Gatekeeper warns on first launch and the build is not notarised. Without `SPARKLE_PRIVATE_KEY` no appcast is produced and the workflow refuses to publish a release, because existing installs would never see the update.
+
 ## 📄 License
 
 This project is licensed under the MIT License. Feel free to use, modify, and distribute it.

@@ -1,0 +1,500 @@
+name: Release DMG
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build, e.g. 1.1.2 (leave empty to use the version in the Xcode project)'
+        required: false
+        default: ''
+      publish:
+        description: 'Create a GitHub Release and refresh the Sparkle appcast'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dmg:
+    name: Build, sign and package
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    env:
+      PROJECT: Framework detector.xcodeproj
+      SCHEME: Framework detector
+      APP_NAME: Framework detector.app
+      VOLUME_NAME: Framework Detector
+      DIST: ${{ github.workspace }}/dist
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_PUBLISH: ${{ inputs.publish }}
+      # Optional: without these the DMG is ad-hoc signed and not notarised.
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+      # Private EdDSA key matching SUPublicEDKey in Framework-detector-Info.plist.
+      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK: $sdk"
+          # The app deploys to macOS 26.0, the test targets to 26.5.
+          min="26.5"
+          if [[ "$(printf '%s\n%s\n' "$min" "$sdk" | sort -V | head -n1)" != "$min" ]]; then
+            echo "::error::macOS SDK $sdk is older than the required $min — use a runner image with a newer Xcode."
+            exit 1
+          fi
+
+      - name: Resolve version
+        id: meta
+        run: |
+          set -euo pipefail
+          version=""
+          publish="false"
+          tag=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+            publish="true"
+          else
+            version="$INPUT_VERSION"
+            publish="${INPUT_PUBLISH:-false}"
+          fi
+
+          if [[ "$publish" != "true" && "$publish" != "false" ]]; then
+            echo "::error::publish must be true or false, got '$publish'"
+            exit 1
+          fi
+          if [[ "$publish" == "true" && -z "$version" ]]; then
+            echo "::error::Publishing needs an explicit version when run manually."
+            exit 1
+          fi
+
+          build=""
+          if [[ -n "$version" ]]; then
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid version '$version' — expected something like 1.1.2 or 1.2.0-beta1."
+              exit 1
+            fi
+            # Sparkle compares build numbers, so derive one that always grows: 1.2.3 -> 10203
+            IFS='.' read -r major minor patch <<< "${version%%-*}"
+            patch="${patch:-0}"
+            build=$(( major * 10000 + minor * 100 + patch ))
+            if [[ "$publish" == "true" ]]; then
+              tag="v$version"
+            fi
+          fi
+
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "publish=$publish"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "version='$version' build='$build' publish='$publish' tag='$tag'"
+
+      - name: Require a Sparkle key for publishing
+        if: ${{ steps.meta.outputs.publish == 'true' && env.SPARKLE_PRIVATE_KEY == '' }}
+        run: |
+          echo "::error::Publishing needs the SPARKLE_PRIVATE_KEY secret (the private key that matches SUPublicEDKey in Framework-detector-Info.plist). Without it the appcast cannot be signed and existing installs would never receive the update. Add the secret, or run this workflow manually with publish disabled to get a DMG only."
+          exit 1
+
+      - name: Import Developer ID certificate
+        id: signing
+        if: ${{ env.MACOS_CERTIFICATE != '' }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/build.keychain"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$p12"
+          security import "$p12" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm -f "$p12"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | grep -m1 'Developer ID Application' \
+            | sed -E 's/.*"(.+)".*/\1/' || true)"
+          if [[ -z "$identity" ]]; then
+            echo "::error::No 'Developer ID Application' identity found in MACOS_CERTIFICATE."
+            security find-identity -v -p codesigning "$keychain" || true
+            exit 1
+          fi
+          team="$APPLE_TEAM_ID"
+          if [[ -z "$team" ]]; then
+            team="$(printf '%s' "$identity" | sed -E 's/.*\(([A-Z0-9]+)\)$/\1/' || true)"
+          fi
+          {
+            echo "identity=$identity"
+            echo "team=$team"
+          } >> "$GITHUB_OUTPUT"
+          echo "Signing as: $identity (team ${team:-unknown})"
+
+      - name: Resolve Swift packages
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -onlyUsePackageVersionsFromResolvedFile
+
+      - name: Build Release
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+          TEAM: ${{ steps.signing.outputs.team }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          settings=("CODE_SIGN_STYLE=Manual")
+          if [[ -n "$IDENTITY" ]]; then
+            settings+=(
+              "CODE_SIGN_IDENTITY=$IDENTITY"
+              "CODE_SIGN_IDENTITY[sdk=macosx*]=$IDENTITY"
+              "DEVELOPMENT_TEAM=$TEAM"
+              "OTHER_CODE_SIGN_FLAGS=--timestamp --options=runtime"
+            )
+          else
+            echo "::warning::No Developer ID certificate configured — the app will be ad-hoc signed and Gatekeeper will warn on first launch."
+            settings+=(
+              "CODE_SIGN_IDENTITY=-"
+              "CODE_SIGN_IDENTITY[sdk=macosx*]=-"
+              "DEVELOPMENT_TEAM="
+              "OTHER_CODE_SIGN_FLAGS="
+            )
+          fi
+          if [[ -n "$VERSION" ]]; then
+            settings+=("MARKETING_VERSION=$VERSION" "CURRENT_PROJECT_VERSION=$BUILD_NUMBER")
+          fi
+
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            -onlyUsePackageVersionsFromResolvedFile \
+            "${settings[@]}" \
+            build
+
+      - name: Inspect the built app
+        id: app
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release/$APP_NAME"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::Built app not found at $app"
+            exit 1
+          fi
+          plist="$app/Contents/Info.plist"
+          read_plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist" 2>/dev/null || true; }
+
+          short="$(read_plist CFBundleShortVersionString)"
+          build="$(read_plist CFBundleVersion)"
+          minos="$(read_plist LSMinimumSystemVersion)"
+          feed="$(read_plist SUFeedURL)"
+          pubkey="$(read_plist SUPublicEDKey)"
+          executable="$(read_plist CFBundleExecutable)"
+          archs="$(lipo -archs "$app/Contents/MacOS/$executable" 2>/dev/null || echo unknown)"
+          signing_info="$(codesign -dv --verbose=2 "$app" 2>&1 || true)"
+          signature="$(printf '%s\n' "$signing_info" | grep -m1 '^Signature=' | cut -d= -f2- || true)"
+          authority="$(printf '%s\n' "$signing_info" | grep -m1 '^Authority=' | cut -d= -f2- || true)"
+
+          if [[ -z "$short" || -z "$build" ]]; then
+            echo "::error::Could not read the version from $plist"
+            exit 1
+          fi
+
+          {
+            echo "app=$app"
+            echo "short_version=$short"
+            echo "build=$build"
+            echo "min_os=$minos"
+            echo "feed=$feed"
+            echo "public_key=$pubkey"
+            echo "archs=$archs"
+            echo "signature=$signature"
+            echo "authority=$authority"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Framework Detector $short ($build) · $archs · signature: ${signature:-none} · ${authority:-ad-hoc}"
+
+      - name: Check the Sparkle signing key
+        id: sparkle
+        env:
+          PUBLIC_KEY: ${{ steps.app.outputs.public_key }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+            echo "::warning::SPARKLE_PRIVATE_KEY is not set — no appcast will be generated."
+            exit 0
+          fi
+          if [[ -z "$PUBLIC_KEY" ]]; then
+            echo "::error::The app has no SUPublicEDKey, so a signed appcast could not be verified by it."
+            exit 1
+          fi
+
+          derived="$(swift -e '
+          import Foundation
+          import CryptoKit
+          let raw = ProcessInfo.processInfo.environment["SPARKLE_PRIVATE_KEY"] ?? ""
+          guard let secret = Data(base64Encoded: raw) else {
+              FileHandle.standardError.write(Data("SPARKLE_PRIVATE_KEY is not valid base64\n".utf8))
+              exit(2)
+          }
+          let publicKey: Data
+          if secret.count == 32 {
+              publicKey = try! Curve25519.Signing.PrivateKey(rawRepresentation: secret).publicKey.rawRepresentation
+          } else if secret.count == 96 {
+              publicKey = secret.subdata(in: 64..<96)
+          } else {
+              FileHandle.standardError.write(Data("unsupported key length: \(secret.count) bytes\n".utf8))
+              exit(3)
+          }
+          print(publicKey.base64EncodedString())
+          ')"
+          if [[ "$derived" != "$PUBLIC_KEY" ]]; then
+            echo "::error::SPARKLE_PRIVATE_KEY does not match the app's SUPublicEDKey ($PUBLIC_KEY). Derived public key: $derived. Shipping anyway would break auto-update for every existing install."
+            exit 1
+          fi
+          echo "mode=signed" >> "$GITHUB_OUTPUT"
+          echo "Sparkle key matches SUPublicEDKey."
+
+      - name: Create the DMG
+        id: dmg
+        env:
+          APP: ${{ steps.app.outputs.app }}
+          SHORT_VERSION: ${{ steps.app.outputs.short_version }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$stage" "$DIST"
+          mkdir -p "$stage" "$DIST"
+          cp -R "$APP" "$stage/"
+          ln -s /Applications "$stage/Applications"
+
+          dmg="$DIST/Framework-detector-$SHORT_VERSION.dmg"
+          hdiutil create -volname "$VOLUME_NAME" -srcfolder "$stage" -ov -format UDZO "$dmg"
+
+          checksum="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+          {
+            echo "dmg=$dmg"
+            echo "sha256=$checksum"
+          } >> "$GITHUB_OUTPUT"
+          echo "Built $(basename "$dmg") ($checksum)"
+
+      - name: Notarize and staple
+        if: ${{ env.MACOS_CERTIFICATE != '' && env.APPLE_API_KEY_ID != '' && env.APPLE_API_ISSUER_ID != '' && env.APPLE_API_PRIVATE_KEY != '' }}
+        env:
+          DMG: ${{ steps.dmg.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          printf '%s' "$APPLE_API_PRIVATE_KEY" | base64 --decode > "$key"
+          chmod 600 "$key"
+
+          set +e
+          out="$(xcrun notarytool submit "$DMG" \
+            --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
+            --wait --timeout 30m 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$out"
+
+          if [[ $status -ne 0 ]]; then
+            id="$(printf '%s' "$out" | grep -m1 -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || true)"
+            if [[ -n "$id" ]]; then
+              echo "--- notarization log ---"
+              xcrun notarytool log "$id" \
+                --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" || true
+            fi
+            echo "::error::Notarization failed."
+            exit 1
+          fi
+
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+
+      - name: Generate the Sparkle appcast
+        id: appcast
+        if: ${{ steps.sparkle.outputs.mode == 'signed' }}
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sparkle_version="$(python3 - <<'PY'
+          import json
+          import pathlib
+
+          resolved = pathlib.Path("Framework detector.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+          data = json.loads(resolved.read_text())
+          for pin in data["pins"]:
+              if pin["identity"] == "sparkle":
+                  print(pin["state"]["version"])
+                  break
+          else:
+              raise SystemExit("Sparkle pin not found in Package.resolved")
+          PY
+          )"
+          echo "Using Sparkle $sparkle_version tooling"
+
+          tools="$RUNNER_TEMP/sparkle"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/sparkle.tar.xz" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/${sparkle_version}/Sparkle-${sparkle_version}.tar.xz"
+          tar -xJf "$tools/sparkle.tar.xz" -C "$tools"
+
+          # Reuse the feed that is already published so older entries survive.
+          if [[ -f appcast.xml ]]; then
+            cp appcast.xml "$DIST/appcast.xml"
+          fi
+
+          # Must run after stapling: the signature covers the final DMG bytes.
+          printf '%s\n' "$SPARKLE_PRIVATE_KEY" | "$tools/bin/generate_appcast" \
+            --ed-key-file - \
+            --download-url-prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/" \
+            --link "https://github.com/${GITHUB_REPOSITORY}" \
+            --full-release-notes-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            --maximum-deltas 0 \
+            "$DIST"
+
+          if ! grep -q 'sparkle:edSignature=' "$DIST/appcast.xml"; then
+            echo "::error::The generated appcast has no sparkle:edSignature — existing installs would refuse the update."
+            exit 1
+          fi
+          echo "appcast=$DIST/appcast.xml" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Framework-detector-${{ steps.app.outputs.short_version }}
+          path: ${{ github.workspace }}/dist/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the appcast
+        if: ${{ steps.sparkle.outputs.mode == 'signed' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: appcast-${{ steps.app.outputs.short_version }}
+          path: ${{ github.workspace }}/dist/appcast.xml
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create the GitHub Release
+        if: ${{ steps.meta.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHORT_VERSION: ${{ steps.app.outputs.short_version }}
+        run: |
+          set -euo pipefail
+          assets=("$DIST"/*.dmg)
+          if [[ -f "$DIST/appcast.xml" ]]; then
+            assets+=("$DIST/appcast.xml")
+          fi
+
+          flags=(--repo "$GITHUB_REPOSITORY" --title "Framework Detector $SHORT_VERSION" --generate-notes)
+          if [[ "$SHORT_VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            flags+=(--target "$GITHUB_SHA")
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — replacing its assets."
+            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" "${flags[@]}"
+          fi
+
+      - name: Commit the appcast to the default branch
+        if: ${{ steps.meta.outputs.publish == 'true' && steps.sparkle.outputs.mode == 'signed' }}
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_ACTOR" == "github-actions[bot]" ]]; then
+            echo "Triggered by the bot — skipping to avoid a loop."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+          cp "$DIST/appcast.xml" appcast.xml
+          if git diff --quiet -- appcast.xml; then
+            echo "appcast.xml is already up to date."
+            exit 0
+          fi
+          git add appcast.xml
+          git commit -m "ci: update appcast for $TAG"
+          git push origin "$BRANCH"
+
+      - name: Summary
+        if: always()
+        env:
+          SHORT_VERSION: ${{ steps.app.outputs.short_version }}
+          BUILD: ${{ steps.app.outputs.build }}
+          ARCHS: ${{ steps.app.outputs.archs }}
+          MIN_OS: ${{ steps.app.outputs.min_os }}
+          AUTHORITY: ${{ steps.app.outputs.authority }}
+          SHA256: ${{ steps.dmg.outputs.sha256 }}
+          PUBLISH: ${{ steps.meta.outputs.publish }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SPARKLE_MODE: ${{ steps.sparkle.outputs.mode }}
+          NOTARIZED: ${{ env.MACOS_CERTIFICATE != '' && env.APPLE_API_KEY_ID != '' && env.APPLE_API_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Framework Detector ${SHORT_VERSION:-?} (${BUILD:-?})"
+            echo
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Architectures | ${ARCHS:-unknown} |"
+            echo "| Minimum macOS | ${MIN_OS:-unknown} |"
+            echo "| Code signature | ${AUTHORITY:-ad-hoc} |"
+            if [[ "$NOTARIZED" == "true" ]]; then
+              echo "| Notarized | yes |"
+            else
+              echo "| Notarized | no — Gatekeeper will warn on first launch |"
+            fi
+            if [[ "$SPARKLE_MODE" == "signed" ]]; then
+              echo "| Sparkle appcast | signed |"
+            else
+              echo "| Sparkle appcast | not generated (SPARKLE_PRIVATE_KEY missing) |"
+            fi
+            echo "| SHA-256 | \`${SHA256:-n/a}\` |"
+            if [[ "$PUBLISH" == "true" ]]; then
+              echo "| Release | https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG} |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
