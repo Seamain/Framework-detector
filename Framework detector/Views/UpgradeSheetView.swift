@@ -146,6 +146,10 @@ struct UpgradeSheetView: View {
                         .font(.caption)
                     Text("Auto-Upgrade  (\(manager.completedCount) / \(manager.totalCount) done)")
                         .font(.caption.bold()).foregroundStyle(.secondary)
+                    if manager.failedCount > 0 {
+                        Text("\(manager.failedCount) failed")
+                            .font(.caption.bold()).foregroundStyle(.orange)
+                    }
                 }
                 Spacer()
             }
