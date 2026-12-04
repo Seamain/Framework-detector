@@ -171,10 +171,12 @@ jobs:
         run: |
           set -euo pipefail
           settings=("CODE_SIGN_STYLE=Manual")
+          # A plain CODE_SIGN_IDENTITY on the command line overrides the
+          # project's "CODE_SIGN_IDENTITY[sdk=macosx*]" — passing the bracketed
+          # form here is mis-parsed by xcodebuild, so it must not be used.
           if [[ -n "$IDENTITY" ]]; then
             settings+=(
               "CODE_SIGN_IDENTITY=$IDENTITY"
-              "CODE_SIGN_IDENTITY[sdk=macosx*]=$IDENTITY"
               "DEVELOPMENT_TEAM=$TEAM"
               "OTHER_CODE_SIGN_FLAGS=--timestamp --options=runtime"
             )
@@ -182,7 +184,6 @@ jobs:
             echo "::warning::No Developer ID certificate configured — the app will be ad-hoc signed and Gatekeeper will warn on first launch."
             settings+=(
               "CODE_SIGN_IDENTITY=-"
-              "CODE_SIGN_IDENTITY[sdk=macosx*]=-"
               "DEVELOPMENT_TEAM="
               "OTHER_CODE_SIGN_FLAGS="
             )

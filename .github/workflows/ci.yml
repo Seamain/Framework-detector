@@ -53,7 +53,6 @@ jobs:
             -onlyUsePackageVersionsFromResolvedFile \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY=- \
-            "CODE_SIGN_IDENTITY[sdk=macosx*]=-" \
             DEVELOPMENT_TEAM= \
             | tee "$RUNNER_TEMP/test.log"
 
