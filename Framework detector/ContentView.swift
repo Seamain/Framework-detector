@@ -57,7 +57,7 @@ struct ContentView: View {
             }
             Button("Skip", role: .cancel) { }
         } message: {
-            Text("Homebrew or MacPorts is detected, but the package directory cannot be read due to sandbox restrictions.\n\nPlease go to 'System Settings → Privacy & Security → Full Disk Access', add 'Architecture Detector' to the list, and click 'Rescan'.")
+            Text("Homebrew or MacPorts is detected, but the package directory cannot be read due to sandbox restrictions.\n\nPlease go to 'System Settings → Privacy & Security → Full Disk Access', add 'Framework Detector' to the list, and click 'Rescan'.")
         }
     }
 
@@ -88,7 +88,7 @@ struct ContentView: View {
             scanButtonPanel
         }
         .navigationSplitViewColumnWidth(min: 200, ideal: 220)
-        .navigationTitle("Architecture Detector")
+        .navigationTitle("Framework Detector")
     }
 
     var scanButtonPanel: some View {
