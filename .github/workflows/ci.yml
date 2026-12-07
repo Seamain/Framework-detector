@@ -41,6 +41,9 @@ jobs:
 
       - name: Run unit tests
         run: |
+          # The runner invokes `bash -e`; this step handles exit codes itself so
+          # the log is always printed.
+          set +e
           set -uo pipefail
           log="$RUNNER_TEMP/test.log"
           marker="$RUNNER_TEMP/test-timed-out"
@@ -66,21 +69,20 @@ jobs:
 
           # If the test session never starts, fail fast with diagnostics
           # instead of hanging until the job timeout.
-          (
-            sleep 600
-            if kill -0 "$pid" 2>/dev/null; then
+          deadline=$(( $(date +%s) + 600 ))
+          while kill -0 "$pid" 2>/dev/null; do
+            if (( $(date +%s) >= deadline )); then
               touch "$marker"
               kill -TERM "$pid" 2>/dev/null || true
               sleep 15
               kill -KILL "$pid" 2>/dev/null || true
+              break
             fi
-          ) &
-          watchdog=$!
+            sleep 5
+          done
 
-          wait "$pid"
-          status=$?
-          kill "$watchdog" 2>/dev/null || true
-
+          status=0
+          wait "$pid" || status=$?
           cat "$log"
 
           if [[ -f "$marker" ]]; then
@@ -92,6 +94,9 @@ jobs:
               --predicate 'process == "testmanagerd" OR process CONTAINS "Framework detector" OR eventMessage CONTAINS "XCTest"' \
               2>/dev/null | tail -60 || true
             exit 1
+          fi
+          if (( status != 0 )); then
+            echo "::error::xcodebuild exited with $status"
           fi
           exit "$status"
 
