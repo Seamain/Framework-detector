@@ -30,6 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
+          swift --version
           sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS SDK: $sdk"
           # The app deploys to macOS 26.0, the test targets to 26.5.
@@ -39,66 +40,34 @@ jobs:
             exit 1
           fi
 
-      - name: Run unit tests
+      - name: Build the app (Release)
         run: |
-          # The runner invokes `bash -e`; this step handles exit codes itself so
-          # the log is always printed.
-          set +e
-          set -uo pipefail
-          log="$RUNNER_TEMP/test.log"
-          marker="$RUNNER_TEMP/test-timed-out"
-          rm -f "$marker"
-
+          set -euo pipefail
           # A plain CODE_SIGN_IDENTITY overrides the project's
           # "CODE_SIGN_IDENTITY[sdk=macosx*]"; the bracketed form is mis-parsed
           # by xcodebuild and must not be passed on the command line.
-          xcodebuild test \
+          xcodebuild build \
             -project "Framework detector.xcodeproj" \
             -scheme "Framework detector" \
+            -configuration Release \
             -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            -only-testing:"Framework detectorTests" \
             -skipMacroValidation \
             -skipPackagePluginValidation \
             -onlyUsePackageVersionsFromResolvedFile \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY=- \
-            DEVELOPMENT_TEAM= \
-            > "$log" 2>&1 &
-          pid=$!
+            DEVELOPMENT_TEAM=
 
-          # If the test session never starts, fail fast with diagnostics
-          # instead of hanging until the job timeout.
-          deadline=$(( $(date +%s) + 600 ))
-          while kill -0 "$pid" 2>/dev/null; do
-            if (( $(date +%s) >= deadline )); then
-              touch "$marker"
-              kill -TERM "$pid" 2>/dev/null || true
-              sleep 15
-              kill -KILL "$pid" 2>/dev/null || true
-              break
-            fi
-            sleep 5
-          done
-
-          status=0
-          wait "$pid" || status=$?
-          cat "$log"
-
-          if [[ -f "$marker" ]]; then
-            echo "::error::The unit tests did not finish within 10 minutes."
-            echo "--- processes still alive ---"
-            pgrep -fl "Framework detector|xctest|testmanagerd" || true
-            echo "--- recent app / testmanagerd logs ---"
-            log show --last 12m --style compact \
-              --predicate 'process == "testmanagerd" OR process CONTAINS "Framework detector" OR eventMessage CONTAINS "XCTest"' \
-              2>/dev/null | tail -60 || true
-            exit 1
-          fi
-          if (( status != 0 )); then
-            echo "::error::xcodebuild exited with $status"
-          fi
-          exit "$status"
+      # The unit tests live in the Xcode test target, but GitHub-hosted macOS
+      # runners never complete the app-hosted test handshake (the app launches,
+      # XCTest is injected, and the session never connects). Package.swift
+      # compiles the same sources and the same test file without an app host,
+      # so the suite actually runs here.
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          swift test 2>&1 | tee "$RUNNER_TEMP/test.log"
 
       - name: Summarise
         if: always()
@@ -107,8 +76,8 @@ jobs:
           {
             echo "### Unit tests"
             echo
-            if grep -qE "Executed [0-9]+ test|Test run with .* (passed|failed)" "$RUNNER_TEMP/test.log" 2>/dev/null; then
-              grep -E "Executed [0-9]+ test|✘|✔|Test run with .* passed|Test run with .* failed" "$RUNNER_TEMP/test.log" | tail -20
+            if grep -qE "Test run with .* (passed|failed)" "$RUNNER_TEMP/test.log" 2>/dev/null; then
+              grep -E "Test run with .* (passed|failed)|✘|recorded an issue" "$RUNNER_TEMP/test.log" | tail -20
             else
               echo "No test results were produced — see the job log."
             fi

@@ -52,8 +52,10 @@ If you are compiling this project yourself and want to distribute it:
 
 Two GitHub Actions workflows live in `.github/workflows/`:
 
-- **`ci.yml`** — builds the app and runs the unit tests on every push to `master`/`develop` and on every pull request.
+- **`ci.yml`** — builds the app in Release and runs the unit tests (`swift test`) on every push to `master`/`develop` and on every pull request.
 - **`release.yml`** — builds, signs, notarises and packages the DMG.
+
+The unit tests are shared between the Xcode test target and `Package.swift`. CI runs them through SwiftPM because GitHub-hosted macOS runners never finish the app-hosted test handshake; locally you can use either `⌘U` in Xcode or `swift test`.
 
 How to trigger a release:
 

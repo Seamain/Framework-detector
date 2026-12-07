@@ -52,8 +52,10 @@
 
 仓库的 `.github/workflows/` 下有两个 GitHub Actions 工作流：
 
-- **`ci.yml`** —— 每次推送到 `master`/`develop` 以及每个 Pull Request 都会编译并运行单元测试。
+- **`ci.yml`** —— 每次推送到 `master`/`develop` 以及每个 Pull Request 都会以 Release 配置编译 App，并用 `swift test` 运行单元测试。
 - **`release.yml`** —— 负责编译、签名、公证并打包 DMG。
+
+单元测试由 Xcode 测试目标与 `Package.swift` 共用。CI 通过 SwiftPM 运行它们，因为 GitHub 托管的 macOS runner 无法完成「App 宿主」测试握手；本地可以在 Xcode 里按 `⌘U`，或直接运行 `swift test`。
 
 触发发布的方式：
 
