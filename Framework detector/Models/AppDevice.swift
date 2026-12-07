@@ -19,3 +19,15 @@ struct AppDevice {
         return "applelogo"
     }()
 }
+
+// MARK: - Runtime
+enum AppRuntime {
+    /// True while the app is hosting an XCTest bundle. Launch-time work such
+    /// as the initial scan and Sparkle's updater stays out of the way then,
+    /// so unit tests start against a quiet app.
+    static let isTesting: Bool = {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+    }()
+}

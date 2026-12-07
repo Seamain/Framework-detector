@@ -20,7 +20,7 @@ jobs:
   test:
     name: Build & unit tests
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 25
 
     steps:
       - name: Check out
@@ -41,7 +41,14 @@ jobs:
 
       - name: Run unit tests
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          log="$RUNNER_TEMP/test.log"
+          marker="$RUNNER_TEMP/test-timed-out"
+          rm -f "$marker"
+
+          # A plain CODE_SIGN_IDENTITY overrides the project's
+          # "CODE_SIGN_IDENTITY[sdk=macosx*]"; the bracketed form is mis-parsed
+          # by xcodebuild and must not be passed on the command line.
           xcodebuild test \
             -project "Framework detector.xcodeproj" \
             -scheme "Framework detector" \
@@ -54,7 +61,39 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY=- \
             DEVELOPMENT_TEAM= \
-            | tee "$RUNNER_TEMP/test.log"
+            > "$log" 2>&1 &
+          pid=$!
+
+          # If the test session never starts, fail fast with diagnostics
+          # instead of hanging until the job timeout.
+          (
+            sleep 600
+            if kill -0 "$pid" 2>/dev/null; then
+              touch "$marker"
+              kill -TERM "$pid" 2>/dev/null || true
+              sleep 15
+              kill -KILL "$pid" 2>/dev/null || true
+            fi
+          ) &
+          watchdog=$!
+
+          wait "$pid"
+          status=$?
+          kill "$watchdog" 2>/dev/null || true
+
+          cat "$log"
+
+          if [[ -f "$marker" ]]; then
+            echo "::error::The unit tests did not finish within 10 minutes."
+            echo "--- processes still alive ---"
+            pgrep -fl "Framework detector|xctest|testmanagerd" || true
+            echo "--- recent app / testmanagerd logs ---"
+            log show --last 12m --style compact \
+              --predicate 'process == "testmanagerd" OR process CONTAINS "Framework detector" OR eventMessage CONTAINS "XCTest"' \
+              2>/dev/null | tail -60 || true
+            exit 1
+          fi
+          exit "$status"
 
       - name: Summarise
         if: always()
@@ -63,9 +102,9 @@ jobs:
           {
             echo "### Unit tests"
             echo
-            if grep -qE "Test Suite .* (passed|failed)|Executed [0-9]+ test" "$RUNNER_TEMP/test.log" 2>/dev/null; then
+            if grep -qE "Executed [0-9]+ test|Test run with .* (passed|failed)" "$RUNNER_TEMP/test.log" 2>/dev/null; then
               grep -E "Executed [0-9]+ test|✘|✔|Test run with .* passed|Test run with .* failed" "$RUNNER_TEMP/test.log" | tail -20
             else
-              echo "See the job log for details."
+              echo "No test results were produced — see the job log."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

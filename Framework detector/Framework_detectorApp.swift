@@ -9,7 +9,8 @@ struct Framework_detectorApp: App {
     private let updaterController: SPUStandardUpdaterController
     
     init() {
-        updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        // Keep Sparkle's updater out of the way while hosting unit tests.
+        updaterController = SPUStandardUpdaterController(startingUpdater: !AppRuntime.isTesting, updaterDelegate: nil, userDriverDelegate: nil)
     }
     #else
     init() {}

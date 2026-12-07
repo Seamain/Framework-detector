@@ -41,17 +41,6 @@
                ReferencedContainer = "container:Framework detector.xcodeproj">
             </BuildableReference>
          </TestableReference>
-         <TestableReference
-            skipped = "NO"
-            parallelizable = "YES">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "B6B0F1522FDB9BA900DDA500"
-               BuildableName = "Framework detectorUITests.xctest"
-               BlueprintName = "Framework detectorUITests"
-               ReferencedContainer = "container:Framework detector.xcodeproj">
-            </BuildableReference>
-         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

@@ -47,6 +47,7 @@ struct ContentView: View {
         }
         .searchable(text: $searchText, placement: .toolbar, prompt: "Search by name")
         .task {
+            guard !AppRuntime.isTesting else { return }
             if !scanner.hasScanned { scanner.startScan(includeSystem: includeSystemApps) }
         }
         .alert("Storage Access Required", isPresented: $scanner.needsPermission) {
