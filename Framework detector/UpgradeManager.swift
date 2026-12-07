@@ -588,9 +588,10 @@ final class UpgradeManager: ObservableObject {
 
     /// Runs `exe` and returns its combined stdout + stderr.
     ///
-    /// The pipe is drained on a background thread while the child runs, so a
-    /// chatty child can never fill the pipe buffer and deadlock. The child is
-    /// terminated when `timeout` elapses or the upgrade is cancelled.
+    /// Nothing here blocks a Swift concurrency thread: the pipe is drained on a
+    /// dispatch queue and exit is awaited through `terminationHandler`. A
+    /// blocking `waitUntilExit()` plus a blocking read starved the watchdog on
+    /// small machines, so timeouts and cancellation silently stopped working.
     @discardableResult
     func run(_ exe: String, args: [String], echo: Bool = true, mergeStderr: Bool = true,
              timeout: Duration = .seconds(120)) async -> ProcessResult {
@@ -608,48 +609,56 @@ final class UpgradeManager: ObservableObject {
         currentChild = child
 
         let buffer = OutputBuffer()
-        Task.detached(priority: .utility) { [weak self] in
+        DispatchQueue(label: "fd.process.reader", qos: .utility).async { [weak self] in
             let handle = child.pipe.fileHandleForReading
             while true {
                 let chunk = handle.availableData
                 if chunk.isEmpty { break }
                 buffer.append(chunk)
                 if echo, let text = String(data: chunk, encoding: .utf8), !text.isEmpty {
-                    let manager = self
-                    await MainActor.run { manager?.output += text }
+                    DispatchQueue.main.async { self?.output += text }
                 }
             }
             buffer.markFinished()
         }
 
+        let timeoutSeconds = Double(timeout.components.seconds)
+            + Double(timeout.components.attoseconds) / 1_000_000_000_000_000_000
+        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "fd.process.watchdog"))
+        watchdog.schedule(deadline: .now() + timeoutSeconds)
+        watchdog.setEventHandler {
+            guard child.process.isRunning else { return }
+            child.markTimedOut()
+            child.terminate()
+        }
+
         let exitCode: Int32 = await withTaskCancellationHandler {
-            await Task.detached(priority: .utility) { () -> Int32 in
-                guard !child.cancelled else { return -1 }
+            await withCheckedContinuation { continuation in
+                guard !child.cancelled else {
+                    continuation.resume(returning: -1)
+                    return
+                }
+                child.process.terminationHandler = { process in
+                    continuation.resume(returning: process.terminationStatus)
+                }
                 do {
                     try child.process.run()
+                    watchdog.resume()
                 } catch {
+                    child.process.terminationHandler = nil
+                    watchdog.cancel()
                     try? child.pipe.fileHandleForWriting.close()
                     buffer.markFinished()
-                    return -1
+                    continuation.resume(returning: -1)
                 }
-                let watchdog = Task.detached(priority: .utility) {
-                    try? await Task.sleep(for: timeout)
-                    if child.process.isRunning {
-                        child.markTimedOut()
-                        child.process.terminate()
-                    }
-                }
-                child.process.waitUntilExit()
-                watchdog.cancel()
-                // Best effort: helps the reader reach EOF if a grandchild
-                // inherited the pipe.
-                try? child.pipe.fileHandleForWriting.close()
-                return child.process.terminationStatus
-            }.value
+            }
         } onCancel: {
             child.markCancelled()
             child.terminate()
         }
+        watchdog.cancel()
+        // Best effort: helps the reader reach EOF if a grandchild inherited the pipe.
+        try? child.pipe.fileHandleForWriting.close()
 
         // Wait for the reader to reach EOF, but never let a stray grandchild
         // that inherited the pipe stall the queue.
@@ -724,13 +733,13 @@ private final class ChildProcess: @unchecked Sendable {
     func markCancelled() { lock.withLock { isCancelled = true } }
     func markTimedOut() { lock.withLock { hasTimedOut = true } }
 
-    /// SIGTERM, then SIGKILL if the child ignores it.
+    /// SIGTERM, then SIGKILL if the child ignores it. Uses a dispatch timer so
+    /// it still fires when the concurrency pool is busy.
     func terminate() {
         guard process.isRunning else { return }
         process.terminate()
         let pid = process.processIdentifier
-        Task.detached(priority: .utility) {
-            try? await Task.sleep(for: .seconds(3))
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
             if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
         }
     }
