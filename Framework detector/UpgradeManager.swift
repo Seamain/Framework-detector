@@ -246,7 +246,9 @@ final class UpgradeManager: ObservableObject {
 
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let systemVersion = SemanticVersion("\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)")
-        guard let release = SparkleFeed.bestRelease(from: releases, systemVersion: systemVersion) else {
+        guard let release = SparkleFeed.bestRelease(from: releases,
+                                                    systemVersion: systemVersion,
+                                                    hostSupportsARM64: AppDevice.isAppleSilicon) else {
             output += "  No release in the feed applies to this Mac\n"; return false
         }
         output += "  Latest: \(release.displayVersion) — \(release.url.lastPathComponent)\n"
@@ -616,7 +618,12 @@ final class UpgradeManager: ObservableObject {
                 if chunk.isEmpty { break }
                 buffer.append(chunk)
                 if echo, let text = String(data: chunk, encoding: .utf8), !text.isEmpty {
-                    DispatchQueue.main.async { self?.output += text }
+                    // Synchronous, so the log is complete once run() returns.
+                    // The main thread is suspended awaiting the child here, so
+                    // this cannot deadlock.
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated { self?.output += text }
+                    }
                 }
             }
             buffer.markFinished()
@@ -838,6 +845,8 @@ struct SparkleRelease: Sendable, Hashable {
     /// Base64 EdDSA signature of the enclosure.
     let edSignature: String?
     let length: Int?
+    /// Lower-cased tokens from `sparkle:hardwareRequirements`, e.g. ["arm64"].
+    let hardwareRequirements: Set<String>
 
     var displayVersion: String { shortVersion ?? buildVersion ?? "?" }
     var comparableVersion: String? { buildVersion ?? shortVersion }
@@ -846,12 +855,14 @@ struct SparkleRelease: Sendable, Hashable {
 enum SparkleFeed {
     /// Picks the newest release that applies to this Mac.
     static func bestRelease(from releases: [SparkleRelease],
-                            systemVersion: SemanticVersion?) -> SparkleRelease? {
+                            systemVersion: SemanticVersion?,
+                            hostSupportsARM64: Bool = true) -> SparkleRelease? {
         let eligible = releases.filter { release in
             if let channel = release.channel, !channel.isEmpty { return false }
             if let minimum = release.minimumSystemVersion,
                let required = SemanticVersion(minimum),
                let systemVersion, required > systemVersion { return false }
+            if release.hardwareRequirements.contains("arm64"), !hostSupportsARM64 { return false }
             return true
         }
         return eligible.max { isOlder($0, than: $1) }
@@ -884,6 +895,7 @@ final class SparkleFeedParser: NSObject, XMLParserDelegate {
     /// `<item>`; the official format uses child elements for most of them.
     private static let textElements = [
         "minimumSystemVersion", "channel", "version", "shortVersionString",
+        "hardwareRequirements",
     ]
 
     static func parse(data: Data) -> [SparkleRelease] {
@@ -957,8 +969,19 @@ final class SparkleFeedParser: NSObject, XMLParserDelegate {
             minimumSystemVersion: value(attributes, "sparkle:minimumSystemVersion"),
             channel: value(attributes, "sparkle:channel"),
             edSignature: value(attributes, "sparkle:edSignature"),
-            length: value(attributes, "length").flatMap { Int($0) }
+            length: value(attributes, "length").flatMap { Int($0) },
+            hardwareRequirements: hardwareRequirements(attributes)
         ))
+    }
+
+    /// Sparkle writes requirements as a whitespace or comma separated list.
+    private func hardwareRequirements(_ attributes: [String: String]) -> Set<String> {
+        guard let raw = value(attributes, "sparkle:hardwareRequirements") else { return [] }
+        let separators = CharacterSet.whitespaces.union(CharacterSet(charactersIn: ","))
+        return Set(raw
+            .components(separatedBy: separators)
+            .map { $0.lowercased() }
+            .filter { !$0.isEmpty })
     }
 
     /// Normalises `<sparkle:minimumSystemVersion>` / `<minimumSystemVersion>`

@@ -261,6 +261,48 @@ struct SparkleFeedTests {
         #expect(SparkleFeedParser.parse(data: Data(feed.utf8)).first?.buildVersion == "7")
     }
 
+    /// `generate_appcast` marks arm64-only builds with a hardware requirement;
+    /// installing one on an Intel Mac would leave the user without a working app.
+    @Test func filtersArm64OnlyReleasesOnIntelHosts() throws {
+        let feed = """
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+         <item>
+          <title>2.0 (arm64 only)</title>
+          <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+          <enclosure url="https://e.com/arm.zip" sparkle:version="200" sparkle:shortVersionString="2.0"/>
+         </item>
+         <item>
+          <title>1.0 (universal)</title>
+          <enclosure url="https://e.com/uni.zip" sparkle:version="100" sparkle:shortVersionString="1.0"/>
+         </item>
+        </channel></rss>
+        """
+        let releases = SparkleFeedParser.parse(data: Data(feed.utf8))
+        let system = try #require(SemanticVersion("27.0"))
+
+        #expect(releases[0].hardwareRequirements == ["arm64"])
+        #expect(releases[1].hardwareRequirements.isEmpty)
+
+        // Apple Silicon takes the newest release…
+        #expect(SparkleFeed.bestRelease(from: releases, systemVersion: system,
+                                        hostSupportsARM64: true)?.shortVersion == "2.0")
+        // …an Intel Mac must fall back to the universal one.
+        #expect(SparkleFeed.bestRelease(from: releases, systemVersion: system,
+                                        hostSupportsARM64: false)?.shortVersion == "1.0")
+    }
+
+    @Test func parsesHardwareRequirementLists() {
+        let feed = """
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+         <item>
+          <sparkle:hardwareRequirements>ARM64, x86_64</sparkle:hardwareRequirements>
+          <enclosure url="https://e.com/a.zip" sparkle:version="1"/>
+         </item>
+        </channel></rss>
+        """
+        #expect(SparkleFeedParser.parse(data: Data(feed.utf8)).first?.hardwareRequirements == ["arm64", "x86_64"])
+    }
+
     @Test func ignoresGarbage() {
         #expect(SparkleFeedParser.parse(data: Data("not xml".utf8)).isEmpty)
         #expect(SparkleFeedParser.parse(data: Data()).isEmpty)
